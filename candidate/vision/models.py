@@ -68,6 +68,8 @@ class TrackResult:
     fps_instant: float
     vlm_sync_age_ms: Optional[float]
     timings_ms: Dict[str, float] = field(default_factory=dict)
+    grounder_status: str = "PENDING"  # "OK" | "NO_TARGET" | "PENDING" | "ERR:<CODE>"
+    mode_label: str = "MOCK"
 
     def to_jsonl_dict(self) -> Dict[str, Any]:
         return {
@@ -89,5 +91,6 @@ class TrackResult:
             "velocity_px_s": [round(v, 2) for v in self.velocity_px_s],
             "fps_instant": round(self.fps_instant, 2),
             "vlm_sync_age_ms": round(self.vlm_sync_age_ms, 2) if self.vlm_sync_age_ms is not None else None,
+            "grounder_status": self.grounder_status,
             "timings_ms": self.timings_ms,
         }

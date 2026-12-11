@@ -24,7 +24,7 @@ VISION_DIR = Path(__file__).resolve().parent
 if str(VISION_DIR) not in sys.path:
     sys.path.insert(0, str(VISION_DIR))
 
-from grounder import AsyncVisionGrounder, VisionGrounder, load_dotenv_file  # noqa: E402
+from grounder import AsyncVisionGrounder, VisionGrounder, load_dotenv_file, short_error_code  # noqa: E402
 from io_utils import (  # noqa: E402
     HAS_CV2,
     VideoOutputWriter,
@@ -65,8 +65,16 @@ class VisionPipeline:
         self.frame_idx = 0
         self.last_vlm_sync_ts_ms: Optional[float] = None
         self.last_vlm_error: Optional[str] = None
+        self.grounder_status: str = "PENDING"
+        self.mode_label: str = (
+            "MOCK(NO_KEY)"
+            if (self.grounder.provider == "mock" and not self.grounder.api_key)
+            else ("MOCK" if self.grounder.provider == "mock" else f"API:{self.grounder.provider}")
+        )
         self._last_roi_mask: Optional[RoiMask] = None
         self._initialized = False
+        self._last_wall_ts: Optional[float] = None
+        self._ema_fps: Optional[float] = None
 
     def process_frame(
         self,
@@ -99,9 +107,11 @@ class VisionPipeline:
             fresh_grounding, src_frame = fresh_pair
             if fresh_grounding.error:
                 self.last_vlm_error = fresh_grounding.error
+                self.grounder_status = short_error_code(fresh_grounding.error)
             else:
                 self.last_vlm_error = None
                 self.last_vlm_sync_ts_ms = fresh_grounding.timestamp_ms
+                self.grounder_status = "OK" if fresh_grounding.present else "NO_TARGET"
                 reanchored = self.tracker.apply_grounding(src_frame, fresh_grounding, current_frame_idx=idx)
                 fresh_applied = reanchored and fresh_grounding.present
         t_pre_ms = (time.perf_counter() - t_pre0) * 1000.0
@@ -123,11 +133,29 @@ class VisionPipeline:
         needs_urgent_sync = status in ("LOST", "REACQUIRING")
         needs_periodic_sync = vlm_age_ms is None or vlm_age_ms >= self.sync_interval_ms
         if needs_urgent_sync or needs_periodic_sync:
-            cooldown = 0.25 if needs_urgent_sync else max(0.5, self.sync_interval_ms / 1000.0)
+            auth_err = self.grounder_status in (
+                "ERR:HTTP_401",
+                "ERR:HTTP_403",
+                "ERR:PLACEHOLDER_KEY",
+                "ERR:NO_KEY",
+            )
+            if auth_err:
+                cooldown = 5.0
+            else:
+                urgent_cd = 0.20 if self.grounder.provider == "mock" else 0.60
+                cooldown = urgent_cd if needs_urgent_sync else max(0.5, self.sync_interval_ms / 1000.0)
             self.async_grounder.submit(frame, description, idx, timestamp_ms, min_cooldown_sec=cooldown)
 
-        total_ms = max(0.05, (time.perf_counter() - t_start) * 1000.0)
-        fps_instant = 1000.0 / total_ms
+        now_ts = time.perf_counter()
+        total_ms = max(0.05, (now_ts - t_start) * 1000.0)
+        if self._last_wall_ts is not None:
+            dt_wall = max(1e-3, now_ts - self._last_wall_ts)
+            raw_fps = min(240.0, 1.0 / dt_wall)
+            self._ema_fps = raw_fps if self._ema_fps is None else (0.25 * raw_fps + 0.75 * self._ema_fps)
+        else:
+            self._ema_fps = min(240.0, 1000.0 / max(1.0, total_ms))
+        self._last_wall_ts = now_ts
+        fps_instant = self._ema_fps
 
         return TrackResult(
             frame_idx=idx,
@@ -149,6 +177,8 @@ class VisionPipeline:
                 "segment_track_ms": round(t_seg_ms, 3),
                 "total_ms": round(total_ms, 3),
             },
+            grounder_status=self.grounder_status,
+            mode_label=self.mode_label,
         )
 
     @property
@@ -157,6 +187,73 @@ class VisionPipeline:
 
     def close(self) -> None:
         self.async_grounder.close()
+
+
+class _SafePreviewWindow:
+    """
+    Crash-proof OpenCV HighGUI window wrapper.
+    Gracefully detects headless OpenCV builds (cv2.error: 'The function is not implemented'),
+    prints the exact pip fix once, disables preview without crashing, and lets recording finish.
+    """
+
+    HEADLESS_FIX_MSG = (
+        "[vision] Warning: OpenCV GUI window is unavailable (headless OpenCV build detected). "
+        "Fix with: pip uninstall -y opencv-python-headless && pip install opencv-python "
+        "(continuing headlessly to save annotated.mp4 and tracks.jsonl)."
+    )
+
+    def __init__(self, enabled: bool, title: str = "ATLAS Level 3 Vision (press 'q' or Esc to stop)") -> None:
+        self.title = title
+        self.enabled = False
+        self._window_created = False
+        if not enabled:
+            return
+        if not HAS_CV2 or cv2 is None:
+            print(
+                "[vision] Warning: --show requested but OpenCV is not installed. "
+                "Install with: pip install -r candidate/vision/requirements.txt"
+            )
+            return
+        try:
+            cv2.namedWindow(self.title, cv2.WINDOW_NORMAL)
+            self._window_created = True
+            self.enabled = True
+        except Exception:
+            print(self.HEADLESS_FIX_MSG)
+            self.enabled = False
+
+    def show_and_check_exit(self, annotated: FrameImage) -> bool:
+        """Display frame and return True if user requested exit via 'q', Esc, or window close."""
+        if not self.enabled or cv2 is None:
+            return False
+        try:
+            bgr = cv2.cvtColor(annotated.data, cv2.COLOR_RGB2BGR)
+            cv2.imshow(self.title, bgr)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), ord("Q"), 27):  # 'q' or Esc
+                return True
+            if cv2.getWindowProperty(self.title, cv2.WND_PROP_VISIBLE) < 1:
+                return True
+            return False
+        except Exception:
+            print(self.HEADLESS_FIX_MSG)
+            self.enabled = False
+            self._window_created = False
+            return False
+
+    def close(self) -> None:
+        if not self._window_created or cv2 is None:
+            return
+        try:
+            cv2.destroyWindow(self.title)
+        except Exception:
+            pass
+        try:
+            cv2.destroyAllWindows()
+        except Exception:
+            pass
+        self._window_created = False
+        self.enabled = False
 
 
 def run_cli(
@@ -180,7 +277,9 @@ def run_cli(
         raise ValueError("Specify exactly one input source: --video <file> OR --live <camera|frame_dir|stream>.")
 
     load_dotenv_file()
-    eff_sync_ms = float(sync_interval_ms or os.environ.get("VISION_SYNC_INTERVAL_MS") or 1500.0)
+    is_webcam = bool(live is not None and live.isdigit())
+    default_sync = 1000.0 if is_webcam else 1500.0
+    eff_sync_ms = float(sync_interval_ms or os.environ.get("VISION_SYNC_INTERVAL_MS") or default_sync)
     grounder = VisionGrounder(
         provider=mode,
         api_url=api_url,
@@ -188,10 +287,21 @@ def run_cli(
         mock_delay_ms=mock_delay_ms,
         mock_json_path=mock_json,
     )
+
+    if mode in ("gemini", "openai") and not grounder.api_key:
+        raise ValueError(
+            f"--mode {mode} requires VISION_API_KEY.\n"
+            "  PowerShell: $env:VISION_API_KEY=\"YOUR_KEY\"; $env:VISION_API_PROVIDER=\"" + mode + "\"\n"
+            "  Bash/macOS: export VISION_API_KEY=\"YOUR_KEY\" VISION_API_PROVIDER=\"" + mode + "\"\n"
+            "Or run offline without an API key using `--mode mock`."
+        )
+
+    # Keep live webcam startup instant (don't freeze UI waiting 1.5s on frame 0)
+    init_wait = 0.15 if is_webcam else (1.5 if grounder.provider != "mock" else 0.5)
     pipeline = VisionPipeline(
         grounder=grounder,
         sync_interval_ms=eff_sync_ms,
-        wait_initial_sec=1.5 if grounder.provider != "mock" else 0.5,
+        wait_initial_sec=init_wait,
     )
 
     out_path = Path(out_dir)
@@ -202,21 +312,45 @@ def run_cli(
     fps_out = 30.0
     if video:
         _, _, fps_out = probe_video_info(video)
+        source_desc = f"video ({video})"
         frame_iter = iter_video_frames(video, max_frames=max_frames)
     else:
         assert live is not None
+        if is_webcam:
+            source_desc = f"live webcam (index {live})"
+        elif Path(live).is_dir():
+            source_desc = f"live frame dir ({live})"
+        else:
+            source_desc = f"live stream ({live})"
         frame_iter = iter_live_frames(live, assumed_fps=fps_out, max_frames=max_frames)
 
+    mode_label = (
+        "OFFLINE MOCK (local color/chroma grounder)"
+        if grounder.provider == "mock"
+        else f"LIVE API ({grounder.provider})"
+    )
+    print(
+        f"[vision] Starting Level 3 pipeline\n"
+        f"  Source  : {source_desc}\n"
+        f"  Backend : {'opencv+numpy' if HAS_CV2 else 'pure-python+ffmpeg'}\n"
+        f"  Mode    : {mode_label} | model={grounder.model} | sync={eff_sync_ms:.0f}ms\n"
+        f"  Prompt  : {prompt!r}\n"
+        f"  Display : {'ON (press q, Esc, or Ctrl+C to stop)' if show else 'OFF (headless)'}"
+    )
+    if mode == "auto" and grounder.provider == "mock" and not mock_json:
+        print(
+            "[vision] Note: VISION_API_KEY is not set -> using offline mock mode. "
+            "To use a live VLM, set VISION_API_KEY (PowerShell: $env:VISION_API_KEY='...'; "
+            "Bash: export VISION_API_KEY='...')."
+        )
+
     writer: Optional[VideoOutputWriter] = None
+    preview = _SafePreviewWindow(enabled=show)
     frame_times_ms: List[float] = []
     render_times_ms: List[float] = []
     status_counts: Dict[str, int] = {"TRACKING": 0, "REACQUIRING": 0, "LOST": 0}
     total_frames = 0
-
-    print(
-        f"[vision] Starting Level 3 pipeline | provider={grounder.provider} ({grounder.model}) | "
-        f"backend={'opencv+numpy' if HAS_CV2 else 'pure-python+ffmpeg'} | prompt={prompt!r}"
-    )
+    reported_vlm_err: Optional[str] = None
 
     try:
         with tracks_path.open("w", encoding="utf-8") as tf:
@@ -226,9 +360,13 @@ def run_cli(
                 status_counts[track.status] = status_counts.get(track.status, 0) + 1
                 total_frames += 1
 
+                if pipeline.last_vlm_error and pipeline.last_vlm_error != reported_vlm_err:
+                    reported_vlm_err = pipeline.last_vlm_error
+                    print(f"[vision] VLM warning: {reported_vlm_err}", file=sys.stderr)
+
                 tf.write(json.dumps(track.to_jsonl_dict()) + "\n")
 
-                if write_video or show:
+                if write_video or preview.enabled:
                     t_r0 = time.perf_counter()
                     annotated = render_overlay(frame, track, pipeline.last_roi_mask, prompt)
                     render_times_ms.append((time.perf_counter() - t_r0) * 1000.0)
@@ -236,15 +374,21 @@ def run_cli(
                         if writer is None:
                             writer = VideoOutputWriter(video_out_path, frame.width, frame.height, fps=fps_out)
                         writer.write(annotated)
-                    if show and HAS_CV2 and cv2 is not None:
-                        cv2.imshow("ATLAS Level 3 Vision", cv2.cvtColor(annotated.data, cv2.COLOR_RGB2BGR))
-                        if cv2.waitKey(1) & 0xFF == ord("q"):
-                            break
+                    if preview.enabled and preview.show_and_check_exit(annotated):
+                        print("[vision] Stop requested from preview window — finalizing outputs...")
+                        break
+    except KeyboardInterrupt:
+        print("\n[vision] Interrupted by user (Ctrl+C) — finalizing annotated.mp4 and tracks.jsonl...")
     finally:
+        # Explicitly close frame generator so webcam capture thread & camera handle release immediately
+        if hasattr(frame_iter, "close"):
+            try:
+                frame_iter.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
         if writer is not None:
             writer.close()
-        if show and HAS_CV2 and cv2 is not None:
-            cv2.destroyAllWindows()
+        preview.close()
         pipeline.close()
 
     if total_frames == 0:
@@ -257,6 +401,7 @@ def run_cli(
 
     summary = {
         "frames": total_frames,
+        "source": source_desc,
         "provider": grounder.provider,
         "model": grounder.model,
         "backend": "opencv+numpy" if HAS_CV2 else "pure-python+ffmpeg",

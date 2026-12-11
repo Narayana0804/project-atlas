@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Tuple
 
 from models import FrameImage, TrackResult
 from segmenter_tracker import RoiMask
@@ -68,6 +70,8 @@ _FONT_3X5 = {
     ".": ["000", "000", "000", "000", "010"],
     ":": ["000", "010", "000", "010", "000"],
     "-": ["000", "000", "111", "000", "000"],
+    "_": ["000", "000", "000", "000", "111"],
+    "/": ["001", "001", "010", "100", "100"],
     "%": ["101", "001", "010", "100", "101"],
     "|": ["010", "010", "010", "010", "010"],
     " ": ["000", "000", "000", "000", "000"],
@@ -206,6 +210,102 @@ def _load_image_file(img_path: Path) -> FrameImage:
     return FrameImage(width=w, height=h, data=proc.stdout[:w * h * 3], is_numpy=False)
 
 
+def _open_cv2_live_capture(cam_src: object, source_label: str) -> Any:
+    """
+    Open a webcam index or network stream with OpenCV.
+    On Windows (os.name == 'nt'), prefers DirectShow (CAP_DSHOW) for reliable
+    fast initialization on Windows 11 and falls back to the default backend.
+    """
+    cap = None
+    if isinstance(cam_src, int) and os.name == "nt" and hasattr(cv2, "CAP_DSHOW"):
+        cap = cv2.VideoCapture(cam_src, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            cap = None
+
+    if cap is None:
+        cap = cv2.VideoCapture(cam_src)
+
+    if not cap.isOpened():
+        cap.release()
+        if isinstance(cam_src, int):
+            raise RuntimeError(
+                f"Could not open webcam index {cam_src}. "
+                f"Try `--live {cam_src + 1}` if you have multiple cameras, close other apps using the camera "
+                "(Teams/Zoom/Browser), or check Windows Settings -> Privacy & security -> Camera permissions."
+            )
+        raise RuntimeError(f"Could not open live stream source: {source_label}")
+
+    # Minimize internal capture buffer lag and cap default webcam resolution to 640x480 for high CPU FPS
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if isinstance(cam_src, int):
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    except Exception:
+        pass
+    return cap
+
+
+class _LatestFrameReader:
+    """
+    Background webcam/stream grabber that continuously drains the OS capture buffer
+    and keeps only the single newest frame, eliminating display lag behind async VLM calls.
+    """
+
+    def __init__(self, cap: Any) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._latest_bgr: Any = None
+        self._latest_seq: int = 0
+        self._eof = False
+        self._thread = threading.Thread(target=self._loop, name="webcam-reader", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        consecutive_failures = 0
+        while not self._stop.is_set():
+            ok, bgr = self._cap.read()
+            if not ok or bgr is None:
+                consecutive_failures += 1
+                if consecutive_failures >= 15:
+                    with self._cond:
+                        self._eof = True
+                        self._cond.notify_all()
+                    return
+                time.sleep(0.01)
+                continue
+            consecutive_failures = 0
+            with self._cond:
+                self._latest_bgr = bgr
+                self._latest_seq += 1
+                self._cond.notify_all()
+
+    def read_latest(self, last_seq: int, timeout_sec: float = 3.0) -> Tuple[Optional[Any], int]:
+        deadline = time.perf_counter() + timeout_sec
+        with self._cond:
+            while not self._stop.is_set() and not self._eof and self._latest_seq == last_seq:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return None, last_seq
+                self._cond.wait(timeout=min(0.1, remaining))
+            if self._latest_bgr is None or self._latest_seq == last_seq:
+                return None, last_seq
+            return self._latest_bgr, self._latest_seq
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        self._thread.join(timeout=1.5)
+        try:
+            self._cap.release()
+        except Exception:
+            pass
+
+
 def iter_live_frames(
     source: str,
     assumed_fps: float = 30.0,
@@ -214,7 +314,7 @@ def iter_live_frames(
     """
     Yield (FrameImage, timestamp_ms) from a live source:
       - Directory of image frames (sorted .png/.jpg/.jpeg/.ppm)
-      - Webcam index (e.g. "0")
+      - Webcam index (e.g. "0") — uses CAP_DSHOW on Windows & drops stale queued frames
       - Live RTSP/HTTP stream URL
     """
     src_path = Path(source)
@@ -233,24 +333,30 @@ def iter_live_frames(
     # Webcam index or network stream
     cam_src: object = int(source) if source.isdigit() else source
     if HAS_CV2:
-        cap = cv2.VideoCapture(cam_src)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open live source: {source}")
+        cap = _open_cv2_live_capture(cam_src, source)
+        reader = _LatestFrameReader(cap)
         t0 = time.perf_counter()
         idx = 0
+        last_seq = 0
         try:
             while True:
                 if max_frames is not None and idx >= max_frames:
                     break
-                ok, bgr = cap.read()
-                if not ok or bgr is None:
+                bgr, seq = reader.read_latest(last_seq, timeout_sec=3.0 if idx == 0 else 2.0)
+                if bgr is None:
+                    if idx == 0 and isinstance(cam_src, int):
+                        raise RuntimeError(
+                            f"Webcam index {cam_src} opened but returned no frames. "
+                            f"Try `--live {cam_src + 1}` or check Windows Camera privacy settings."
+                        )
                     break
+                last_seq = seq
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 ts_ms = (time.perf_counter() - t0) * 1000.0
                 yield FrameImage(width=rgb.shape[1], height=rgb.shape[0], data=rgb, is_numpy=True), ts_ms
                 idx += 1
         finally:
-            cap.release()
+            reader.close()
         return
 
     if isinstance(cam_src, str) and (cam_src.startswith("http://") or cam_src.startswith("https://") or cam_src.startswith("rtsp://")):
@@ -368,12 +474,20 @@ def render_overlay(
                 ay = int(round(cy + 38 * math.sin(rad)))
                 cv2.arrowedLine(out, (cx, cy), (ax, ay), (250, 204, 21), 2, tipLength=0.25)
 
-        # HUD top bar
+        # Top HUD bar: tracking status + FPS + geometry
         cv2.rectangle(out, (0, 0), (w, 34), (15, 23, 42), -1)
         cv2.rectangle(out, (8, 6), (138, 28), badge_rgb, -1)
         cv2.putText(out, track.status, (14, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (15, 23, 42), 2)
-        hud = f"FPS:{track.fps_instant:5.1f} | Area:{track.area_px}px | Angle:{track.orientation_deg if track.orientation_deg is not None else 0:.1f}deg | {prompt[:28]}"
+        hud = f"FPS:{track.fps_instant:5.1f} | Area:{track.area_px}px | Angle:{track.orientation_deg if track.orientation_deg is not None else 0:.1f}deg"
         cv2.putText(out, hud, (148, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (226, 232, 240), 1)
+
+        # Bottom HUD bar: active mode (API vs MOCK) + grounder status + prompt
+        g_stat = track.grounder_status or "PENDING"
+        g_rgb = (34, 197, 94) if g_stat == "OK" else ((239, 68, 68) if g_stat.startswith("ERR") else (245, 158, 11))
+        cv2.rectangle(out, (0, h - 28), (w, h), (15, 23, 42), -1)
+        cv2.putText(out, f"{track.mode_label}", (10, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (148, 163, 184), 1)
+        cv2.putText(out, f"GND:{g_stat}", (118, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.46, g_rgb, 2)
+        cv2.putText(out, f"Prompt: {prompt[:34]}", (275, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (226, 232, 240), 1)
         return FrameImage(width=w, height=h, data=out, is_numpy=True)
 
     # Pure-Python overlay renderer
@@ -450,6 +564,15 @@ def render_overlay(
     ang_str = f"{track.orientation_deg:.1f}" if track.orientation_deg is not None else "NA"
     hud = f"FPS:{track.fps_instant:.1f} | AREA:{track.area_px} | ANG:{ang_str}"
     _py_draw_text(buf, w, h, 120, 10, hud, (226, 232, 240), scale=2)
+
+    # Bottom HUD bar: mode (API vs MOCK) + grounder status
+    g_stat = track.grounder_status or "PENDING"
+    g_rgb = (34, 197, 94) if g_stat == "OK" else ((239, 68, 68) if g_stat.startswith("ERR") else (245, 158, 11))
+    bot_h = min(24, h)
+    for py in range(h - bot_h, h):
+        row_off = py * stride
+        buf[row_off:row_off + stride] = bytes([15, 23, 42] * w)
+    _py_draw_text(buf, w, h, 10, h - 16, f"{track.mode_label} | GND:{g_stat}", g_rgb, scale=2)
     return FrameImage(width=w, height=h, data=buf, is_numpy=False)
 
 

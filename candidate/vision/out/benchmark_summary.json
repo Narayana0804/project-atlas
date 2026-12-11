@@ -27,30 +27,30 @@
   },
   "test_parser_and_errors": {
     "passed": true,
-    "checks": 6
+    "checks": 8
   },
   "test_end_to_end_video": {
     "passed": true,
     "frames": 120,
     "seg1_tracking": 40,
-    "seg1_mean_centroid_err_px": 2.68,
+    "seg1_mean_centroid_err_px": 2.48,
     "seg1_mean_angle_err_deg": 0.19,
     "absence_lost_frames": 23,
     "absence_hallucinations": 0,
     "post_reentry_tracking": 40,
-    "vlm_calls": 8,
-    "annotated_mp4_bytes": 226233,
-    "video_run_fps": 48.0
+    "vlm_calls": 10,
+    "annotated_mp4_bytes": 219245,
+    "video_run_fps": 24.96
   },
   "test_live_frame_dir": {
     "passed": true,
     "frames": 24,
     "status_counts": {
-      "TRACKING": 17,
-      "REACQUIRING": 5,
-      "LOST": 2
+      "TRACKING": 23,
+      "REACQUIRING": 1,
+      "LOST": 0
     },
-    "sustained_fps": 49.64
+    "sustained_fps": 29.05
   },
   "benchmark_cpu": {
     "passed": true,
@@ -59,14 +59,21 @@
     "frames_benchmarked": 199,
     "vlm_async_delay_ms": 250.0,
     "vlm_calls_completed": 5,
-    "avg_preprocess_ms": 0.007,
-    "avg_segment_track_ms": 16.548,
-    "avg_total_frame_ms": 16.565,
-    "p50_frame_ms": 15.24,
-    "p95_frame_ms": 30.374,
-    "avg_overlay_render_ms": 8.428,
-    "sustained_fps": 60.27,
-    "peak_python_heap_mb": 0.09,
-    "process_max_rss_mb": 211.32
+    "avg_preprocess_ms": 0.045,
+    "avg_segment_track_ms": 26.472,
+    "avg_total_frame_ms": 26.525,
+    "p50_frame_ms": 24.045,
+    "p95_frame_ms": 40.219,
+    "avg_overlay_render_ms": 10.151,
+    "sustained_fps": 37.65,
+    "peak_python_heap_mb": 0.15,
+    "process_max_rss_mb": 211.28
+  },
+  "test_real_world_webcam_stress": {
+    "passed": true,
+    "frames": 30,
+    "dimmed_frames_tracked": 15,
+    "mean_centroid_err_px": 1.67,
+    "max_centroid_err_px": 3.4
   }
 }

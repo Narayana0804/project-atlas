@@ -35,7 +35,7 @@ from grounder import VisionGrounder, parse_grounding_json  # noqa: E402
 from io_utils import HAS_CV2, VideoOutputWriter, probe_video_info, render_overlay  # noqa: E402
 from models import FrameImage  # noqa: E402
 from runner import VisionPipeline, run_cli  # noqa: E402
-from segmenter_tracker import clean_and_measure_binary_mask  # noqa: E402
+from segmenter_tracker import LocalSegmenterTracker, clean_and_measure_binary_mask  # noqa: E402
 
 try:
     import numpy as np  # type: ignore
@@ -206,6 +206,13 @@ def test_parser_and_error_handling() -> Dict[str, Any]:
     )
     assert r_box2d.present and r_box2d.bbox_norm == (0.1, 0.2, 0.4, 0.6)
 
+    # 3b. Gemini list-wrapped box_2d & OpenAI pixel bbox_px normalization
+    r_list = parse_grounding_json('[{"box_2d": [250, 500, 750, 900], "label": "red box"}]', 2, 66.6, 120.0, "gemini")
+    assert r_list.present and r_list.bbox_norm == (0.5, 0.25, 0.9, 0.75)
+
+    r_px = parse_grounding_json('{"present": true, "bbox_px": [160, 120, 320, 360]}', 2, 66.6, 120.0, "openai", frame_w=640, frame_h=480)
+    assert r_px.present and r_px.bbox_norm == (0.25, 0.25, 0.5, 0.75)
+
     # 4. Explicit absence
     r_abs = parse_grounding_json('{"present": false, "confidence": 0.0, "bbox_norm": null}', 3, 100.0, 95.0, "openai")
     assert not r_abs.present and r_abs.bbox_norm is None and r_abs.error is None
@@ -225,7 +232,43 @@ def test_parser_and_error_handling() -> Dict[str, Any]:
         missing_caught = True
     assert missing_caught, "Missing video path must raise FileNotFoundError/RuntimeError"
 
-    return {"passed": True, "checks": 6}
+    # Provider auto-routing + placeholder key protection + bounded LOST FPS
+    g_ph = VisionGrounder(provider="auto", api_key="YOUR_GEMINI_API_KEY", model="gemini-2.5-flash")
+    assert g_ph.provider == "gemini", f"gemini model must route to gemini, got {g_ph.provider}"
+    blank = FrameImage(width=32, height=32, data=bytes(32 * 32 * 3))
+    r_ph = g_ph.ground(blank, "pen", 0, 0.0)
+    assert r_ph.error and r_ph.error.startswith("PLACEHOLDER_API_KEY"), f"Expected placeholder guard, got {r_ph.error}"
+
+    g_quoted = VisionGrounder(provider="auto", api_key=' "AIzaDummyKey12345" ')
+    assert g_quoted.provider == "gemini" and g_quoted.api_key == "AIzaDummyKey12345"
+
+    g_prefixed = VisionGrounder(provider="gemini", api_key="AIzaDummyKey12345", model="models/gemini-2.5-flash")
+    assert g_prefixed.model == "gemini-2.5-flash" and "models/models/" not in g_prefixed.api_url
+
+    best_m = VisionGrounder._select_best_gemini_model(
+        {
+            "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        },
+        exclude_model="gemini-2.5-flash",
+    )
+    assert best_m == "gemini-2.5-flash-lite", f"Expected gemini-2.5-flash-lite fallback, got {best_m}"
+
+    g_oai = VisionGrounder(provider="auto", api_key="sk-dummy-openai-key")
+    assert g_oai.provider == "openai"
+
+    pipe_lost = VisionPipeline(grounder=VisionGrounder(provider="mock"), wait_initial_sec=0.0)
+    try:
+        tr_lost = pipe_lost.process_frame(blank, 0.0, "the red block")
+        assert 0.1 <= tr_lost.fps_instant <= 240.0, f"Unrealistic LOST FPS: {tr_lost.fps_instant}"
+    finally:
+        pipe_lost.close()
+
+    return {"passed": True, "checks": 14}
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +487,145 @@ def benchmark_cpu_fps_and_memory() -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Test 6: Real-World Webcam Stress Test (Textured Wood + Skin Distractor + Lighting Shift)
+# ---------------------------------------------------------------------------
+
+def test_real_world_webcam_stress() -> Dict[str, Any]:
+    """
+    Simulates real indoor Windows 11 webcam challenges:
+      - Noisy textured wooden desk background (warm orange-brown hues)
+      - Large human skin-toned distractor (RGB ~ 212, 158, 126) right next to the target
+      - Moving red box whose brightness drops by -30% mid-stream (webcam auto-exposure shift)
+    Verifies both HSV mock grounding and illumination-invariant segmentation stay locked on
+    the true red box without locking onto skin or wood and without collapsing on dimming.
+    """
+    w, h = 640, 480
+    # Build deterministic textured wood background (RGB ~ 152, 116, 84 with grain)
+    bg = bytearray(w * h * 3)
+    for y in range(h):
+        row = y * w * 3
+        grain_y = ((y * 7) % 19) - 9
+        for x in range(w):
+            grain = (((x * 13 + y * 5) % 17) - 8) + grain_y
+            idx = row + x * 3
+            bg[idx] = max(0, min(255, 152 + grain))
+            bg[idx + 1] = max(0, min(255, 116 + grain))
+            bg[idx + 2] = max(0, min(255, 84 + grain))
+    # Large skin-toned distractor ("hand/face") on the left side (x=170, y=240)
+    _draw_rotated_rect_into_rgb(bg, w, h, 170.0, 240.0, 75.0, 55.0, 8.0, (212, 158, 126))
+    base_wood_skin = bytes(bg)
+
+    grounder = VisionGrounder(provider="mock")
+    pipeline = VisionPipeline(grounder=grounder, sync_interval_ms=900.0, wait_initial_sec=0.5)
+
+    c_errs: List[float] = []
+    tracked_dim = 0
+    try:
+        for i in range(30):
+            buf = bytearray(base_wood_skin)
+            cx = 390.0 + i * 3.0
+            cy = 235.0 + 18.0 * math.sin(i * 0.25)
+            # Drop exposure by 30% on frames 15..29 to simulate webcam auto-exposure shift
+            dim = 0.70 if i >= 15 else 1.0
+            red_rgb = (int(196 * dim), int(34 * dim), int(40 * dim))
+            _draw_rotated_rect_into_rgb(buf, w, h, cx, cy, 42.0, 28.0, 12.0, red_rgb)
+
+            if HAS_CV2 and np is not None:
+                fr = FrameImage(w, h, np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy(), is_numpy=True)
+            else:
+                fr = FrameImage(w, h, bytes(buf), is_numpy=False)
+
+            res = pipeline.process_frame(fr, i * 33.33, "the red box")
+            assert res.status == "TRACKING", f"Lost target on noisy/dimmed stress frame {i}: status={res.status}"
+            assert res.centroid_px is not None
+            err = math.hypot(res.centroid_px[0] - cx, res.centroid_px[1] - cy)
+            # Must stay on red box (x > 330), NEVER jump to skin distractor at x=170!
+            assert res.centroid_px[0] > 320.0, f"False lock onto skin/wood distractor at x={res.centroid_px[0]:.1f}"
+            assert err < 14.0, f"Centroid drift too large on stress frame {i}: {err:.1f} px"
+            c_errs.append(err)
+            if i >= 15:
+                tracked_dim += 1
+    finally:
+        pipeline.close()
+
+    return {
+        "passed": True,
+        "frames": 30,
+        "dimmed_frames_tracked": tracked_dim,
+        "mean_centroid_err_px": round(sum(c_errs) / len(c_errs), 2),
+        "max_centroid_err_px": round(max(c_errs), 2),
+    }
+
+
+def test_thin_glossy_pen_vs_hand_and_wall() -> Dict[str, Any]:
+    """
+    Test 7: Thin glossy horizontal cyan pen held next to a large warm-lit skin hand
+    and a dull terracotta/red wall background under fluorescent lighting, queried with
+    an uncolored prompt ('a cylynderical pen') and color prompt ('a blue pen').
+    Verifies YCrCb skin rejection, specular-highlight chroma continuity, elongation
+    scoring, and tight thin-object mask tracking with zero background leakage.
+    """
+    w, h = 640, 360
+    buf = bytearray(w * h * 3)
+    # Neutral office backdrop + dull red wall on left + warm skin face & large hand on right
+    for y in range(h):
+        row = y * w * 3
+        for x in range(w):
+            # Neutral dark-gray background
+            r, g, b = 62, 64, 66
+            # Dull red background wall on left
+            if 10 <= x <= 210 and 60 <= y <= 230:
+                r, g, b = 88, 38, 28
+            # Warm face in center behind pen
+            if 260 <= x <= 390 and 95 <= y <= 265:
+                r, g, b = 96, 82, 64
+            # Large warm skin hand on right (the distractor that previously hijacked tracking)
+            if 445 <= x <= 575 and 140 <= y <= 310:
+                r, g, b = 138, 96, 70
+            # Horizontal glossy light-cyan cylindrical pen across center (y=176..190, x=280..448)
+            if 280 <= x <= 448 and 176 <= y <= 190:
+                if x < 335:
+                    # Shaded barrel
+                    r, g, b = 95, 144, 154
+                else:
+                    # Overhead fluorescent specular highlight along glossy shaft
+                    r, g, b = 195, 232, 237
+            idx = row + x * 3
+            buf[idx] = r
+            buf[idx + 1] = g
+            buf[idx + 2] = b
+
+    frame = FrameImage(width=w, height=h, data=bytes(buf))
+    grounder = VisionGrounder(provider="mock")
+    gt_cx, gt_cy = 364.0, 183.0
+
+    checked = {}
+    for prompt in ("a cylynderical pen", "a blue pen"):
+        res = grounder.ground(frame, prompt, frame_idx=0, timestamp_ms=0.0)
+        assert res.present and res.bbox_norm is not None, f"Failed to ground {prompt!r}"
+        tracker = LocalSegmenterTracker()
+        tracker.apply_grounding(frame, res)
+        status, geom, _, _, _ = tracker.update(frame, timestamp_ms=33.0, fresh_grounding_applied=True)
+        assert status == "TRACKING" and geom.valid and geom.centroid_px is not None, (
+            f"Tracker failed on {prompt!r}: status={status}"
+        )
+        cx, cy = geom.centroid_px
+        err = math.hypot(cx - gt_cx, cy - gt_cy)
+        assert err < 20.0, f"Pen centroid error too large for {prompt!r}: {err:.1f}px (got {cx:.1f},{cy:.1f})"
+        assert abs(geom.orientation_deg) < 12.0, (
+            f"Pen orientation off for {prompt!r}: {geom.orientation_deg:.1f}deg"
+        )
+        assert geom.area_px < 6000, f"Mask leaked into background for {prompt!r}: area={geom.area_px}px"
+        checked[prompt] = {
+            "centroid_err_px": round(err, 2),
+            "angle_deg": round(geom.orientation_deg, 2),
+            "area_px": geom.area_px,
+        }
+
+    return {"passed": True, "prompts": checked}
+
+
 def main() -> None:
     print("=" * 72)
     print("PROJECT ATLAS — Level 3 Verification & CPU FPS Benchmark")
@@ -475,17 +657,29 @@ def main() -> None:
         f"overlay={t5['avg_overlay_render_ms']} ms | peak_heap={t5['peak_python_heap_mb']} MB"
     )
 
+    t6 = test_real_world_webcam_stress()
+    print(
+        f"[PASS] 6. Real-World Webcam Stress Test (textured wood + skin distractor + -30% exposure): "
+        f"mean_err={t6['mean_centroid_err_px']}px, max_err={t6['max_centroid_err_px']}px, "
+        f"dimmed_tracked={t6['dimmed_frames_tracked']}/15"
+    )
+
+    t7 = test_thin_glossy_pen_vs_hand_and_wall()
+    print(f"[PASS] 7. Glossy Cylindrical Pen vs. Hand & Red Wall Test: {t7['prompts']}")
+
     report = {
         "test_mask_geometry": t1,
         "test_parser_and_errors": t2,
         "test_end_to_end_video": t3,
         "test_live_frame_dir": t4,
         "benchmark_cpu": t5,
+        "test_real_world_webcam_stress": t6,
+        "test_thin_glossy_pen_vs_hand_and_wall": t7,
     }
     summary_path = VISION_DIR / "out" / "benchmark_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"\nAll 5 verification & benchmark suites PASSED. Summary saved to {summary_path}")
+    print(f"\nAll 7 verification & benchmark suites PASSED. Summary saved to {summary_path}")
 
 
 if __name__ == "__main__":
