@@ -1,7 +1,7 @@
 {
-  "mode": "js-module",
+  "mode": "command",
   "entry": "candidate/controller/missionController.js",
-  "command": "python candidate/controller/mission_controller.py",
+  "command": "python3 candidate/controller/mission_controller.py",
   "timeoutMs": 15000,
   "notes": "Set \"mode\" to \"js-module\" (uses entry) or \"command\" (runs any language command such as Python, C++, Go, Rust against ATLAS_SIM_URL)."
 }

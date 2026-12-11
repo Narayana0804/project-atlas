@@ -1,0 +1,83 @@
+{
+  "id": "custom_dual_gate_slalom",
+  "name": "Custom L1 Experiment — Multi-Obstacle 3D Gate & Double Slip",
+  "level": 1,
+  "description": "Custom stress test combining an inner equipment rack (z<=0.48m), a low central baffle (z<=0.36m), and a tall outer sensor column (z<=0.88m), plus shifted stations, rotated EM-01, bounded sensor noise, and 2 transient gripper slips.",
+  "workspace": {
+    "xMin": -0.75,
+    "xMax": 0.85,
+    "yMin": -0.80,
+    "yMax": 0.80,
+    "zMin": 0.0,
+    "zMax": 1.15
+  },
+  "initialJoints": [0, 0, 0, 0, 1.5707963267948966, 0],
+  "platforms": [
+    {
+      "id": "source_station",
+      "label": "Source Station A (Shifted)",
+      "role": "source",
+      "position": [0.48, -0.36, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    },
+    {
+      "id": "destination_station",
+      "label": "Processing Station B (Shifted)",
+      "role": "destination",
+      "position": [0.44, 0.36, 0.02],
+      "size": [0.18, 0.18, 0.04],
+      "yaw": 0
+    }
+  ],
+  "objects": [
+    {
+      "id": "EM-01",
+      "name": "Energy Module 01",
+      "position": [0.48, -0.36, 0.08],
+      "yaw": -0.60,
+      "size": [0.07, 0.07, 0.08]
+    }
+  ],
+  "destination": {
+    "id": "destination_station",
+    "targetObjectId": "EM-01",
+    "position": [0.44, 0.36, 0.08],
+    "surfaceZ": 0.04,
+    "tolerance": 0.025,
+    "zTolerance": 0.012,
+    "yawTolerance": null
+  },
+  "obstacles": [
+    {
+      "id": "inner_rack_center",
+      "type": "box",
+      "position": [0.26, 0.0, 0.24],
+      "size": [0.14, 0.10, 0.48],
+      "yaw": 0
+    },
+    {
+      "id": "center_baffle",
+      "type": "box",
+      "position": [0.42, 0.0, 0.18],
+      "size": [0.14, 0.08, 0.36],
+      "yaw": 0
+    },
+    {
+      "id": "outer_tall_column",
+      "type": "cylinder",
+      "position": [0.58, 0.06, 0.44],
+      "radius": 0.065,
+      "height": 0.88
+    }
+  ],
+  "sensorNoise": {
+    "enabled": true,
+    "maxPositionError": 0.010,
+    "maxYawError": 0.08
+  },
+  "faultInjection": {
+    "enabled": true,
+    "gripperSlipAttempts": 2
+  }
+}
