@@ -1,0 +1,72 @@
+{
+  "test_mask_geometry": {
+    "passed": true,
+    "cases": [
+      {
+        "gt_angle_deg": 0.0,
+        "est_angle_deg": 0.0,
+        "angle_err_deg": 0.0,
+        "centroid_err_px": 0.0,
+        "area_err_pct": 0.0
+      },
+      {
+        "gt_angle_deg": 32.5,
+        "est_angle_deg": 32.52,
+        "angle_err_deg": 0.024,
+        "centroid_err_px": 0.0,
+        "area_err_pct": 0.06
+      },
+      {
+        "gt_angle_deg": -48.0,
+        "est_angle_deg": -48.0,
+        "angle_err_deg": 0.003,
+        "centroid_err_px": 0.0,
+        "area_err_pct": 0.23
+      }
+    ]
+  },
+  "test_parser_and_errors": {
+    "passed": true,
+    "checks": 6
+  },
+  "test_end_to_end_video": {
+    "passed": true,
+    "frames": 120,
+    "seg1_tracking": 40,
+    "seg1_mean_centroid_err_px": 2.68,
+    "seg1_mean_angle_err_deg": 0.19,
+    "absence_lost_frames": 23,
+    "absence_hallucinations": 0,
+    "post_reentry_tracking": 40,
+    "vlm_calls": 8,
+    "annotated_mp4_bytes": 226233,
+    "video_run_fps": 48.0
+  },
+  "test_live_frame_dir": {
+    "passed": true,
+    "frames": 24,
+    "status_counts": {
+      "TRACKING": 17,
+      "REACQUIRING": 5,
+      "LOST": 2
+    },
+    "sustained_fps": 49.64
+  },
+  "benchmark_cpu": {
+    "passed": true,
+    "backend": "pure-python+ffmpeg",
+    "resolution": "640x480",
+    "frames_benchmarked": 199,
+    "vlm_async_delay_ms": 250.0,
+    "vlm_calls_completed": 5,
+    "avg_preprocess_ms": 0.007,
+    "avg_segment_track_ms": 16.548,
+    "avg_total_frame_ms": 16.565,
+    "p50_frame_ms": 15.24,
+    "p95_frame_ms": 30.374,
+    "avg_overlay_render_ms": 8.428,
+    "sustained_fps": 60.27,
+    "peak_python_heap_mb": 0.09,
+    "process_max_rss_mb": 211.32
+  }
+}
